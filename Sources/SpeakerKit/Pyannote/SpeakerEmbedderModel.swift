@@ -215,42 +215,59 @@ public final class SpeakerEmbedderModel: @unchecked Sendable {
 
         let chunkSpeakerMasks = try MLMultiArray(shape: [1, speakerDimensionForMasks(), NSNumber(value: framesPerChunk)], dataType: .float16)
 
-        let speakersCount = context.speakersCount
-        let totalSpeakers = windowsCount * speakersCount
-        for i in 0..<totalSpeakers {
-            for j in 0..<framesPerChunk {
-                chunkSpeakerMasks[[0, i, j] as [NSNumber]] = 0 as NSNumber
+        // 掩码中未被窗口覆盖的帧和非活跃槽位保持零权重。
+        chunkSpeakerMasks.withUnsafeMutableBytes { bytes, _ in
+            if let base = bytes.baseAddress {
+                memset(base, 0, bytes.count)
             }
         }
 
+        let speakersCount = context.speakersCount
         let windowTimelinesForChunk = context.chunkIndices
         let speakerIds = context.speakerIds
         let framesPerWindowCount = context.framesPerWindowCount
         let overlappedSpeakerActivity = context.overlappedSpeakerActivity
-        for windowIdx in 0..<windowsCount {
-            let activeSpeakersIndex = context.activeSpeakerIndices(for: windowIdx)
 
-            guard !activeSpeakersIndex.isEmpty else {
-                Logging.debug("[SpeakerEmbedder] No active speakers for chunk \(chunkIndex) in window \(windowIdx), continue")
-                continue
-            }
+        func fillMasks(write: (Int, Int, Float) -> Void) {
+            var overlapWeights = [Float](repeating: 0, count: framesPerWindowCount)
+            for windowIdx in 0..<windowsCount {
+                let activeSpeakers = context.activeSpeakerIndices(for: windowIdx)
+                guard !activeSpeakers.isEmpty else {
+                    Logging.debug("[SpeakerEmbedder] No active speakers for chunk \(chunkIndex) in window \(windowIdx), continue")
+                    continue
+                }
 
-            let timelineIndices = windowTimelinesForChunk[windowIdx]
-            for speakerIdx in 0..<speakersCount {
-                let chunkSpeakerIdx = windowIdx * speakersCount + speakerIdx
+                let timelineIndices = windowTimelinesForChunk[windowIdx]
                 for frameIdx in 0..<framesPerWindowCount {
-                    let speakerMaskValue = speakerIds[[windowIdx, frameIdx, speakerIdx] as [NSNumber]].floatValue
+                    let overlap = overlappedSpeakerActivity[[windowIdx, frameIdx] as [NSNumber]].floatValue
+                    overlapWeights[frameIdx] = 1 - overlap
+                }
 
-                    let overlappedActivity = overlappedSpeakerActivity[[windowIdx, frameIdx] as [NSNumber]].floatValue
-                    let filteredValue = speakerMaskValue * (1 - overlappedActivity)
-
-                    let windowFrameIdx = timelineIndices[frameIdx]
-                    if activeSpeakersIndex.contains(speakerIdx) {
-                        chunkSpeakerMasks[[0, chunkSpeakerIdx, windowFrameIdx] as [NSNumber]] = filteredValue as NSNumber
+                for speakerIdx in activeSpeakers {
+                    let row = windowIdx * speakersCount + speakerIdx
+                    for frameIdx in 0..<framesPerWindowCount {
+                        let activity = speakerIds[[windowIdx, frameIdx, speakerIdx] as [NSNumber]].floatValue
+                        write(row, timelineIndices[frameIdx], activity * overlapWeights[frameIdx])
                     }
                 }
             }
         }
+
+        #if arch(x86_64)
+        // Intel 平台保留 Core ML 的 Float16 转换。
+        fillMasks { row, frame, value in
+            chunkSpeakerMasks[[0, row, frame] as [NSNumber]] = value as NSNumber
+        }
+        #else
+        chunkSpeakerMasks.withUnsafeMutableBytes { bytes, strides in
+            let masks = bytes.bindMemory(to: UInt16.self)
+            let rowStride = strides[1]
+            let frameStride = strides[2]
+            fillMasks { row, frame, value in
+                masks[row * rowStride + frame * frameStride] = Float16(value).bitPattern
+            }
+        }
+        #endif
 
         let waveformCount = audioChunk.shape[0].intValue
         let waveform = try reshapeMultiArray(audioChunk, to: [1, waveformCount])
