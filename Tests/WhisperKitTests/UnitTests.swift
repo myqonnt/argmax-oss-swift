@@ -2594,6 +2594,36 @@ final class UnitTests: XCTestCase {
         }
     }
 
+    func testDynamicTimeWarpingStridedMatrixPreservesTiePath() throws {
+        // The logical values match the simple-matrix test. Padding is deliberately
+        // filled with different values so reading it would change the path.
+        let storage = UnsafeMutablePointer<Float>.allocate(capacity: 21)
+        storage.initialize(repeating: -100, count: 21)
+        defer { storage.deallocate() }
+        let matrix = try MLMultiArray(
+            dataPointer: UnsafeMutableRawPointer(storage),
+            shape: [3, 3],
+            dataType: .float32,
+            strides: [8, 2],
+            deallocator: nil
+        )
+        let weights: [[Float]] = [[1, 1, 1], [5, 2, 1], [1, 5, 2]]
+        matrix.withUnsafeMutableBufferPointer(ofType: Float.self) { elements, strides in
+            for index in elements.indices {
+                elements[index] = 42
+            }
+            for row in weights.indices {
+                for column in weights[row].indices {
+                    elements[row * strides[0] + column * strides[1]] = weights[row][column]
+                }
+            }
+        }
+
+        let result = try SegmentSeeker().dynamicTimeWarping(withMatrix: matrix)
+        XCTAssertEqual(result.textIndices, [0, 1, 1, 2, 2])
+        XCTAssertEqual(result.timeIndices, [0, 0, 1, 1, 2])
+    }
+
     func testDynamicTimeWarpingLargeMatrix() {
         // Create a large matrix with non-linear characteristics
         let numberOfRows: NSNumber = 448

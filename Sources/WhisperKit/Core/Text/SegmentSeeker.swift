@@ -190,57 +190,92 @@ open class SegmentSeeker: SegmentSeeking {
 
     // MARK: - Word Timestamps
 
-    /// Matrix is a 2D array of alignment weights of shape (n, m) where n is the number of rows representing text tokens
-    /// and m is the number of columns representing audio tokens
+    /// Aligns a matrix whose rows are text tokens and whose columns are audio tokens.
+    /// Keeps only two rows of cumulative costs and stores one direction byte per cell.
     func dynamicTimeWarping(withMatrix matrix: MLMultiArray) throws -> (textIndices: [Int], timeIndices: [Int]) {
-        guard matrix.shape.count == 2,
-              let numberOfRows = matrix.shape[0] as? Int,
-              let numberOfColumns = matrix.shape[1] as? Int
-        else {
+        guard matrix.shape.count == 2 else {
             throw WhisperError.segmentingFailed("Invalid alignment matrix shape")
         }
 
-        // Initialize cost matrix and trace matrix
-        var costMatrix = Array(repeating: Array(repeating: Double.infinity, count: numberOfColumns + 1), count: numberOfRows + 1)
-        var traceMatrix = Array(repeating: Array(repeating: -1, count: numberOfColumns + 1), count: numberOfRows + 1)
+        let rows = matrix.shape[0].intValue
+        let columns = matrix.shape[1].intValue
+        guard rows > 0, columns > 0 else { return ([], []) }
 
-        costMatrix[0][0] = 0
-        for i in 1...numberOfColumns {
-            traceMatrix[0][i] = 2
-        }
-        for i in 1...numberOfRows {
-            traceMatrix[i][0] = 1
-        }
-
-        for row in 1...numberOfRows {
-            for column in 1...numberOfColumns {
-                let matrixValue = -matrix[(row - 1) * numberOfColumns + (column - 1)].doubleValue
-                let costDiagonal = costMatrix[row - 1][column - 1]
-                let costUp = costMatrix[row - 1][column]
-                let costLeft = costMatrix[row][column - 1]
-
-                let (computedCost, traceValue) = minCostAndTrace(
-                    costDiagonal: costDiagonal,
-                    costUp: costUp,
-                    costLeft: costLeft,
-                    matrixValue: matrixValue
-                )
-
-                costMatrix[row][column] = computedCost
-                traceMatrix[row][column] = traceValue
+        switch matrix.dataType {
+        #if !((os(macOS) || targetEnvironment(macCatalyst)) && arch(x86_64))
+        case .float16:
+            return dynamicTimeWarping(matrix, rows: rows, columns: columns, ofType: Float16.self)
+        #endif
+        case .float32:
+            return dynamicTimeWarping(matrix, rows: rows, columns: columns, ofType: Float.self)
+        case .double:
+            return dynamicTimeWarping(matrix, rows: rows, columns: columns, ofType: Double.self)
+        default:
+            return dynamicTimeWarping(rows: rows, columns: columns) { row, column in
+                matrix[row * columns + column].doubleValue
             }
         }
-
-        let dtw = backtrace(fromTraceMatrix: traceMatrix)
-
-        return dtw
     }
 
-    func minCostAndTrace(costDiagonal: Double, costUp: Double, costLeft: Double, matrixValue: Double) -> (Double, Int) {
+    private func dynamicTimeWarping<Scalar: MLShapedArrayScalar & BinaryFloatingPoint>(
+        _ matrix: MLMultiArray,
+        rows: Int,
+        columns: Int,
+        ofType scalarType: Scalar.Type
+    ) -> (textIndices: [Int], timeIndices: [Int]) {
+        matrix.withUnsafeMutableBufferPointer(ofType: scalarType) { elements, strides in
+            let rowStride = strides[0]
+            let columnStride = strides[1]
+            return dynamicTimeWarping(rows: rows, columns: columns) { row, column in
+                Double(elements[row * rowStride + column * columnStride])
+            }
+        }
+    }
+
+    private func dynamicTimeWarping(
+        rows: Int,
+        columns: Int,
+        weightAt: (Int, Int) -> Double
+    ) -> (textIndices: [Int], timeIndices: [Int]) {
+        let rowWidth = columns + 1
+        var previousCosts = [Double](repeating: .infinity, count: rowWidth)
+        var currentCosts = [Double](repeating: .infinity, count: rowWidth)
+        var directions = [UInt8](repeating: 2, count: (rows + 1) * rowWidth)
+
+        previousCosts[0] = 0
+        for row in 1...rows {
+            let directionOffset = row * rowWidth
+            directions[directionOffset] = 1
+            currentCosts[0] = .infinity
+
+            for column in 1...columns {
+                let (cost, direction) = minCostAndTrace(
+                    costDiagonal: previousCosts[column - 1],
+                    costUp: previousCosts[column],
+                    costLeft: currentCosts[column - 1],
+                    matrixValue: -weightAt(row - 1, column - 1)
+                )
+                currentCosts[column] = cost
+                directions[directionOffset + column] = direction
+            }
+
+            swap(&previousCosts, &currentCosts)
+        }
+
+        return backtrace(from: directions, rows: rows, columns: columns)
+    }
+
+    private func minCostAndTrace(
+        costDiagonal: Double,
+        costUp: Double,
+        costLeft: Double,
+        matrixValue: Double
+    ) -> (Double, UInt8) {
         let c0 = costDiagonal + matrixValue
         let c1 = costUp + matrixValue
         let c2 = costLeft + matrixValue
 
+        // Keep the original tie rule: only a strict winner can move diagonally or up.
         if c0 < c1 && c0 < c2 {
             return (c0, 0)
         } else if c1 < c0 && c1 < c2 {
@@ -250,28 +285,24 @@ open class SegmentSeeker: SegmentSeeking {
         }
     }
 
-    func backtrace(fromTraceMatrix traceMatrix: [[Int]]) -> (textIndices: [Int], timeIndices: [Int]) {
-        var i = traceMatrix.count - 1
-        var j = traceMatrix[0].count - 1
-
+    private func backtrace(
+        from directions: [UInt8],
+        rows: Int,
+        columns: Int
+    ) -> (textIndices: [Int], timeIndices: [Int]) {
+        let rowWidth = columns + 1
+        var row = rows
+        var column = columns
         var textIndices = [Int]()
         var timeIndices = [Int]()
 
-        while i > 0 || j > 0 {
-            textIndices.append(i - 1)
-            timeIndices.append(j - 1)
+        while row > 0 || column > 0 {
+            textIndices.append(row - 1)
+            timeIndices.append(column - 1)
 
-            switch traceMatrix[i][j] {
-                case 0:
-                    i -= 1
-                    j -= 1
-                case 1:
-                    i -= 1
-                case 2:
-                    j -= 1
-                default:
-                    break
-            }
+            let direction = directions[row * rowWidth + column]
+            if direction != 2 { row -= 1 }
+            if direction != 1 { column -= 1 }
         }
 
         return (textIndices.reversed(), timeIndices.reversed())
