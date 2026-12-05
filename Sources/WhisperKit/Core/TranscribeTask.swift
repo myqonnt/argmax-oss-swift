@@ -154,12 +154,16 @@ open class TranscribeTask {
                 Logging.info("Decoding \(Logging.formatTimestamp(timeOffset))s - \(Logging.formatTimestamp(timeOffsetEnd))s")
 
                 // Overload progress callback to include windowId
-                let windowId = Int(timings.totalDecodingWindows - timings.totalDecodingFallbacks)
-                let decodingCallback: TranscriptionCallback = { progress in
-                    guard let callback = callback else { return nil }
-                    var windowProgress = progress
-                    windowProgress.windowId = windowId
-                    return callback(windowProgress)
+                let decodingCallback: TranscriptionCallback?
+                if let callback {
+                    let windowId = Int(timings.totalDecodingWindows - timings.totalDecodingFallbacks)
+                    decodingCallback = { progress in
+                        var windowProgress = progress
+                        windowProgress.windowId = windowId
+                        return callback(windowProgress)
+                    }
+                } else {
+                    decodingCallback = nil
                 }
 
                 try Task.checkCancellation()

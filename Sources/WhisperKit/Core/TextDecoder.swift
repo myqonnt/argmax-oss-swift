@@ -222,57 +222,123 @@ public extension TextDecoding {
         return prefilledDecoderInputs
     }
 
-    static func updateKVCache(keyTensor: MLMultiArray, keySlice: MLMultiArray,
-                              valueTensor: MLMultiArray, valueSlice: MLMultiArray,
-                              insertAtIndex index: Int)
-    {
-        let tensorShape = keyTensor.shape.map { $0.intValue }
-        let sliceShape = keySlice.shape.map { $0.intValue }
-        let sliceStrides = keySlice.strides.map { $0.intValue } // same for val
-        let bytesPerSample = MemoryLayout<FloatType>.size
+    /// Writes returned key and value slices into the cache before the next prediction.
+    /// Each buffer keeps its own layout, including when the key and value strides differ.
+    static func updateKVCache(
+        keyTensor: MLMultiArray,
+        keySlice: MLMultiArray,
+        valueTensor: MLMultiArray,
+        valueSlice: MLMultiArray,
+        insertAtIndex index: Int
+    ) {
+        let keyShape = keyTensor.shape
+        let keySliceShape = keySlice.shape
+        let valueShape = valueTensor.shape
+        let valueSliceShape = valueSlice.shape
+        precondition([keyShape, keySliceShape, valueShape, valueSliceShape].allSatisfy {
+            $0.count == 4 && $0[0].intValue == 1 && $0[2].intValue == 1
+        }, "KV caches and slices must have shape [1, channels, 1, tokens]")
 
-        keyTensor.withUnsafeMutableBytes { keyTensorPointer, keyTargetStrides in
-            keySlice.withUnsafeBytes { keySlicePointer in
-                valueTensor.withUnsafeMutableBytes { valueTensorPointer, valueTargetStrides in
-                    valueSlice.withUnsafeBytes { valueSlicePointer in
-                        // Hoist base addresses out of the parallel loop so they're
-                        // computed once. Each iteration writes to a disjoint slice
-                        // (offsets computed from j), so concurrent access is safe
-                        // even though the pointer types aren't Sendable.
-                        guard
-                            let keyDestBaseAddress = keyTensorPointer.baseAddress,
-                            let keySrcBaseAddress = keySlicePointer.baseAddress,
-                            let valDestBaseAddress = valueTensorPointer.baseAddress,
-                            let valSrcBaseAddress = valueSlicePointer.baseAddress
+        let channels = keyShape[1].intValue
+        let tokens = keySliceShape[3].intValue
+        precondition(
+            keySliceShape[1].intValue == channels &&
+                valueShape[1].intValue == channels && valueSliceShape[1].intValue == channels &&
+                valueSliceShape[3].intValue == tokens,
+            "KV cache and slice dimensions must match"
+        )
+        precondition(
+            index >= 0 && index <= keyShape[3].intValue - tokens && index <= valueShape[3].intValue - tokens,
+            "KV slice position is outside the cache"
+        )
+        let keyType = keyTensor.dataType
+        let valueType = valueTensor.dataType
+        precondition(keyType == keySlice.dataType && valueType == valueSlice.dataType, "KV cache and slice types must match")
+
+        keyTensor.withUnsafeMutableBytes { keyDestination, keyDestinationStrides in
+            valueTensor.withUnsafeMutableBytes { valueDestination, valueDestinationStrides in
+                keySlice.withUnsafeMutableBytes { keySource, keySourceStrides in
+                    valueSlice.withUnsafeMutableBytes { valueSource, valueSourceStrides in
+                        guard let keyDestinationBase = keyDestination.baseAddress,
+                              let valueDestinationBase = valueDestination.baseAddress,
+                              let keySourceBase = keySource.baseAddress,
+                              let valueSourceBase = valueSource.baseAddress
                         else { return }
-                        nonisolated(unsafe) let keyDestBase = keyDestBaseAddress
-                        nonisolated(unsafe) let keySrcBase = keySrcBaseAddress
-                        nonisolated(unsafe) let valDestBase = valDestBaseAddress
-                        nonisolated(unsafe) let valSrcBase = valSrcBaseAddress
-                        // Assuming batch size is always 1
-                        DispatchQueue.concurrentPerform(iterations: tensorShape[1]) { j in
-                            // Slice size is 3 for prefill and 1 for decode loops
-                            for k in 0..<sliceShape[3] {
-                                // Equivalent to:
-                                // `tensor[0, j, 0, k + index] = slice[0, j, 0, k + index]`
-                                let keyDestIndex = j * keyTargetStrides[1] + (index + k) * keyTargetStrides[3]
-                                let keyDest = keyDestBase + keyDestIndex * bytesPerSample
 
-                                let keySliceIndex = j * sliceStrides[1] + k * sliceStrides[3]
-                                let keySrc = keySrcBase + keySliceIndex * bytesPerSample
-                                memcpy(keyDest, keySrc, bytesPerSample)
+                        if tokens == 1 && keyType == .float16 && valueType == .float16 {
+                            let elementSize = MemoryLayout<UInt16>.size
+                            let keyDestinationStep = keyDestinationStrides[1] * elementSize
+                            let valueDestinationStep = valueDestinationStrides[1] * elementSize
+                            let keySourceStep = keySourceStrides[1] * elementSize
+                            let valueSourceStep = valueSourceStrides[1] * elementSize
+                            let keyOffset = index * keyDestinationStrides[3] * elementSize
+                            let valueOffset = index * valueDestinationStrides[3] * elementSize
 
-                                let valDestIndex = j * valueTargetStrides[1] + (index + k) * valueTargetStrides[3]
-                                let valDest = valDestBase + valDestIndex * bytesPerSample
-
-                                let valSliceIndex = j * sliceStrides[1] + k * sliceStrides[3]
-                                let valSrc = valSrcBase + valSliceIndex * bytesPerSample
-                                memcpy(valDest, valSrc, bytesPerSample)
+                            // Copy the FP16 bit patterns without invoking memcpy for each element.
+                            for channel in 0..<channels {
+                                let keyBits = keySourceBase.load(fromByteOffset: channel * keySourceStep, as: UInt16.self)
+                                let valueBits = valueSourceBase.load(fromByteOffset: channel * valueSourceStep, as: UInt16.self)
+                                keyDestinationBase.storeBytes(of: keyBits, toByteOffset: keyOffset + channel * keyDestinationStep, as: UInt16.self)
+                                valueDestinationBase.storeBytes(of: valueBits, toByteOffset: valueOffset + channel * valueDestinationStep, as: UInt16.self)
                             }
+                        } else {
+                            copyKVCacheSlice(
+                                from: keySourceBase, sourceStrides: keySourceStrides,
+                                to: keyDestinationBase, destinationStrides: keyDestinationStrides,
+                                index: index, channels: channels, tokens: tokens, elementSize: kvCacheElementSize(keyType)
+                            )
+                            copyKVCacheSlice(
+                                from: valueSourceBase, sourceStrides: valueSourceStrides,
+                                to: valueDestinationBase, destinationStrides: valueDestinationStrides,
+                                index: index, channels: channels, tokens: tokens, elementSize: kvCacheElementSize(valueType)
+                            )
                         }
                     }
                 }
             }
+        }
+    }
+
+    private static func copyKVCacheSlice(
+        from source: UnsafeRawPointer,
+        sourceStrides: [Int],
+        to destination: UnsafeMutableRawPointer,
+        destinationStrides: [Int],
+        index: Int,
+        channels: Int,
+        tokens: Int,
+        elementSize: Int
+    ) {
+        let sourceChannelStep = sourceStrides[1] * elementSize
+        let destinationChannelStep = destinationStrides[1] * elementSize
+        let sourceTokenStep = sourceStrides[3] * elementSize
+        let destinationTokenStep = destinationStrides[3] * elementSize
+        let destinationStart = destination + index * destinationTokenStep
+
+        for channel in 0..<channels {
+            let sourceChannel = source + channel * sourceChannelStep
+            let destinationChannel = destinationStart + channel * destinationChannelStep
+            if sourceTokenStep == elementSize && destinationTokenStep == elementSize {
+                destinationChannel.copyMemory(from: sourceChannel, byteCount: tokens * elementSize)
+            } else {
+                for token in 0..<tokens {
+                    (destinationChannel + token * destinationTokenStep)
+                        .copyMemory(from: sourceChannel + token * sourceTokenStep, byteCount: elementSize)
+                }
+            }
+        }
+    }
+
+    private static func kvCacheElementSize(_ dataType: MLMultiArrayDataType) -> Int {
+        switch dataType {
+        case .float16: return MemoryLayout<UInt16>.size
+        case .float32, .int32: return MemoryLayout<UInt32>.size
+        case .double: return MemoryLayout<UInt64>.size
+        default:
+            if #available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *), dataType == .int8 {
+                return MemoryLayout<UInt8>.size
+            }
+            preconditionFailure("Unsupported KV cache element type")
         }
     }
 
@@ -596,11 +662,15 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
                 // Force the token unless it's the last prefill token and both are timestamps
                 if !(isLastPrefillToken && isTimestampToken && modelPredictedTimestamp) {
                     nextToken = currentTokens[tokenIndex]
-                    Logging.debug("Forcing prompt tokenIndex: \(tokenIndex), token: \(nextToken), text: \(tokenizer.decode(tokens: [nextToken]))")
+                    if Logging.isLoggingEnabled(for: .debug) {
+                        Logging.debug("Forcing prompt tokenIndex: \(tokenIndex), token: \(nextToken), text: \(tokenizer.decode(tokens: [nextToken]))")
+                    }
                 } else {
                     // Last prefill was a timestamp but the model predicted a timestamp
                     currentTokens[tokenIndex] = nextToken
-                    Logging.debug("Skipping prompt tokenIndex: \(tokenIndex), token: \(nextToken), text: \(tokenizer.decode(tokens: [nextToken]))")
+                    if Logging.isLoggingEnabled(for: .debug) {
+                        Logging.debug("Skipping prompt tokenIndex: \(tokenIndex), token: \(nextToken), text: \(tokenizer.decode(tokens: [nextToken]))")
+                    }
                 }
             }
 
@@ -612,7 +682,7 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
             decoderInputs.inputIds[0] = NSNumber(value: nextToken)
             decoderInputs.cacheLength[0] = NSNumber(value: tokenIndex)
 
-            if tokenIndex <= 3 {
+            if tokenIndex <= 3, Logging.isLoggingEnabled(for: .debug) {
                 debugCaches(decoderInputs: decoderInputs, tokenIndex: tokenIndex)
             }
 
@@ -665,7 +735,9 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
             nextToken = sampleResult.tokens.last!
             let nextTokenLogProb = sampleResult.logProbs.last!
 
-            Logging.debug("Predicted next tokenIndex: \(tokenIndex + 1), token: \(nextToken), text: \(tokenizer.decode(tokens: [nextToken]))")
+            if Logging.isLoggingEnabled(for: .debug) {
+                Logging.debug("Predicted next tokenIndex: \(tokenIndex + 1), token: \(nextToken), text: \(tokenizer.decode(tokens: [nextToken]))")
+            }
 
             let samplingTime = Date().timeIntervalSince(samplingStartTime)
             timings.decodingSampling += samplingTime
@@ -735,17 +807,18 @@ open class TextDecoder: TextDecoding, WhisperMLModel {
                 timings.decodingKvCaching += kvTime
                 timings.totalKVUpdateRuns += 1
 
-                // Prepare results
-                let wordTokens = currentTokens.filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-                let slicedTextTokens = options.skipSpecialTokens ? wordTokens : currentTokens
-                let currentTranscript = tokenizer.decode(tokens: slicedTextTokens)
-                let averageLogProb = logProbs.reduce(0, +) / Float(logProbs.count)
-                let compressionRatio = TextUtilities.compressionRatio(of: currentTokens)
+                if let callback {
+                    let displayTokens = options.skipSpecialTokens
+                        ? currentTokens.filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+                        : currentTokens
+                    let result = TranscriptionProgress(
+                        timings: timings,
+                        text: tokenizer.decode(tokens: displayTokens),
+                        tokens: currentTokens,
+                        avgLogprob: logProbs.reduce(0, +) / Float(logProbs.count),
+                        compressionRatio: TextUtilities.compressionRatio(of: currentTokens)
+                    )
 
-                let result = TranscriptionProgress(timings: timings, text: currentTranscript, tokens: currentTokens, avgLogprob: averageLogProb, compressionRatio: compressionRatio)
-
-                // Call the callback if it is provided on a background thread
-                if let callback = callback {
                     Task.detached(priority: .low) { [earlyStopActor] in
                         let shouldContinue = callback(result)
                         if let shouldContinue = shouldContinue, !shouldContinue, !isPrefill {

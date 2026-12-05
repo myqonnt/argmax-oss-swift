@@ -811,10 +811,15 @@ open class WhisperKit {
                     let batchSize = audioArrayBatch.count
 
                     // Setup callback to keep track of batches and chunks
-                    let batchedAudioCallback: TranscriptionCallback = { progress in
-                        var batchedProgress = progress
-                        batchedProgress.windowId = audioIndex + batchIndex * batchSize
-                        return callback?(batchedProgress)
+                    let batchedAudioCallback: TranscriptionCallback?
+                    if let callback {
+                        batchedAudioCallback = { progress in
+                            var batchedProgress = progress
+                            batchedProgress.windowId = audioIndex + batchIndex * batchSize
+                            return callback(batchedProgress)
+                        }
+                    } else {
+                        batchedAudioCallback = nil
                     }
 
                     // Setup segment callback to track chunk seek positions for segment discovery
