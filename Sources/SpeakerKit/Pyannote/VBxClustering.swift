@@ -15,14 +15,14 @@ actor VBxClustering: Clusterer {
         return _speakerEmbeddings
     }
 
-    func update(config: VBxClusteringConfig) async -> ClusteringResult {
+    func update(config: VBxClusteringConfig) async throws -> ClusteringResult {
         guard !_speakerEmbeddings.isEmpty else {
             return ClusteringResult(clusterIndices: [], speakerEmbeddings: [])
         }
 
         _speakerEmbeddings.sort { ($0.windowIndex, $0.speakerIndex) < ($1.windowIndex, $1.speakerIndex) }
 
-        let (clusters, _) = cluster(embeddings: _speakerEmbeddings, config: config)
+        let (clusters, _, _) = cluster(embeddings: _speakerEmbeddings, config: config)
 
         for (clusterIndex, clusterId) in clusters.enumerated() {
             _speakerEmbeddings[clusterIndex].clusterId = clusterId
@@ -30,7 +30,8 @@ actor VBxClustering: Clusterer {
 
         return ClusteringResult(
             clusterIndices: clusters,
-            speakerEmbeddings: _speakerEmbeddings
+            speakerEmbeddings: _speakerEmbeddings,
+            speakerCentroids: centroids
         )
     }
 
@@ -45,7 +46,7 @@ actor VBxClustering: Clusterer {
     func cluster(
         embeddings: [SpeakerEmbedding],
         config: VBxClusteringConfig
-    ) -> (clusters: [Int], linkageMatrix: [[Float]]) {
+    ) throws -> (clusters: [Int], linkageMatrix: [[Float]], centroids: [Int: [Float]]) {
         let trainableEmbeddings = embeddings.filter { $0.nonOverlappedFrameRatio > config.minActiveRatio }
         let embeddingsFloats = trainableEmbeddings.map { $0.embedding }
 
@@ -57,13 +58,13 @@ actor VBxClustering: Clusterer {
             return embedding.map { $0 / norm }
         }
 
-        let linkageMatrix = ClusterAlgorithms.fastLinkage(embeddings: embeddingsNormalized)
+        let linkageMatrix = try ClusterAlgorithms.fastLinkage(embeddings: embeddingsNormalized)
 
         var clusters = assignFlatClusters(linkage: linkageMatrix, threshold: config.threshold)
 
         Logging.debug("Calling vbx with \(pldaEmbeddingsFloats.count) embeddings")
 
-        let (speakerAssignmentMatrix, speakerPriorProbabilities) = VariationalBayesHiddenMarkovModel.vbx(
+        let (speakerAssignmentMatrix, speakerPriorProbabilities) = try VariationalBayesHiddenMarkovModel.vbx(
             ahcClusters: clusters,
             pldaEmbeddings: pldaEmbeddingsFloats,
             speakerRelevanceFactorA: config.speakerRelevanceFactorA,
@@ -122,7 +123,17 @@ actor VBxClustering: Clusterer {
             }
         }
 
-        return (clusters, linkageMatrix)
+        // Returned centroids use final assignments and the caller-selected embedding source,
+        // uniform across all paths (VBx weighted, kMeans correction, AHC fallback). Empty
+        // clusters (no surviving members under .trainableOnly) are not keyed.
+        let finalCentroids = centroidsFromFinalAssignments(
+            assignments: clusters,
+            embeddings: embeddings,
+            source: config.centroidSource,
+            minActiveRatio: config.minActiveRatio
+        )
+
+        return (clusters, linkageMatrix, finalCentroids)
     }
 
     // MARK: - Internal Methods
