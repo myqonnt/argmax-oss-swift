@@ -193,7 +193,7 @@ actor PyannoteDiarizerActor {
                 self.timings.numberOfEmbedderWorkers = embedderWorkerCount
 
                 try await withThrowingTaskGroup(of: Void.self) { group in
-                    let outputQueue = SpeakerSegmenterOutputQueue(capacity: max(2, embedderWorkerCount))
+                    let outputQueue = SpeakerSegmenterOutputQueue<SpeakerSegmenterOutput>(capacity: max(2, embedderWorkerCount))
 
                     for _ in 0..<embedderWorkerCount {
                         group.addTask { [processedAudioSeconds, progressReporter] in
@@ -202,8 +202,10 @@ actor PyannoteDiarizerActor {
                                 let startTime = CFAbsoluteTimeGetCurrent()
                                 do {
                                     let embeddings = try await embedderModel.embed(segmenterOutput: output)
+                                    guard !Task.isCancelled else { break }
                                     await clusterer.add(speakerEmbeddings: embeddings)
                                 } catch {
+                                    try Task.checkCancellation()
                                     Logging.error("[PyannoteDiarizer] Error processing embeddings: \(error)")
                                 }
                                 let elapsed = (CFAbsoluteTimeGetCurrent() - startTime) * 1_000
@@ -291,7 +293,7 @@ actor PyannoteDiarizerActor {
                 self.timings.numberOfEmbedderWorkers = embedderWorkerCount
 
                 try await withThrowingTaskGroup(of: Void.self) { group in
-                    let outputQueue = SpeakerSegmenterOutputQueue(capacity: max(2, embedderWorkerCount))
+                    let outputQueue = SpeakerSegmenterOutputQueue<SpeakerSegmenterOutput>(capacity: max(2, embedderWorkerCount))
 
                     for _ in 0..<embedderWorkerCount {
                         group.addTask { [processedAudioSeconds, progressReporter] in
@@ -300,8 +302,10 @@ actor PyannoteDiarizerActor {
                                 let startTime = CFAbsoluteTimeGetCurrent()
                                 do {
                                     let embeddings = try await embedderModel.embed(segmenterOutput: output)
+                                    guard !Task.isCancelled else { break }
                                     await clusterer.add(speakerEmbeddings: embeddings)
                                 } catch {
+                                    try Task.checkCancellation()
                                     Logging.error("[PyannoteDiarizer] Error processing embeddings: \(error)")
                                 }
                                 let elapsed = (CFAbsoluteTimeGetCurrent() - startTime) * 1_000
@@ -343,6 +347,7 @@ actor PyannoteDiarizerActor {
                 processedAudioSeconds += clipSeconds
             }
 
+            try Task.checkCancellation()
             await progressReporter.report(completed: 100)
         }
     }
@@ -375,6 +380,7 @@ actor PyannoteDiarizerActor {
         let resolvedOptions = options ?? PyannoteDiarizationOptions()
         let clusteringConfig = clusterer.clusteringConfig(from: resolvedOptions)
         let clusteringResult = try await clusterer.update(config: clusteringConfig)
+        try Task.checkCancellation()
         timings.numberOfEmbeddings = clusteringResult.speakerEmbeddings.count
         timings.clusteringTime = (CFAbsoluteTimeGetCurrent() - startTime) * 1_000
 
@@ -388,6 +394,7 @@ actor PyannoteDiarizerActor {
 
         Logging.debug(timings.debugDescription)
 
+        try Task.checkCancellation()
         diarizationResult.timings = timings
         progressObj.completedUnitCount = 100
         progressCallback?(progressObj)
@@ -640,7 +647,7 @@ private actor ProgressReporter {
     }
 
     func report(completed: Int64) {
-        if completed > progress.completedUnitCount {
+        if !Task.isCancelled && completed > progress.completedUnitCount {
             progress.completedUnitCount = completed
             callback?(progress)
         }
@@ -649,22 +656,37 @@ private actor ProgressReporter {
 
 // MARK: - SpeakerSegmenterOutputQueue
 
-private actor SpeakerSegmenterOutputQueue {
+actor SpeakerSegmenterOutputQueue<Output: Sendable> {
     private let capacity: Int
-    private var outputs: [SpeakerSegmenterOutput] = []
-    private var waiters: [CheckedContinuation<SpeakerSegmenterOutput?, Never>] = []
+    private var outputs: [Output] = []
+    private var waiters: [CheckedContinuation<Output?, Never>] = []
     private var pushWaiters: [CheckedContinuation<Void, Never>] = []
     private var isFinished = false
+
+    var waitingWorkerCount: Int { waiters.count + pushWaiters.count }
 
     init(capacity: Int) {
         self.capacity = max(1, capacity)
     }
 
-    func push(_ output: SpeakerSegmenterOutput) async {
+    // All workers belong to one clip. Cancelling a suspended worker must release
+    // its peers too, even if the segmenter cannot reach its normal finish() call.
+    private func cancel() {
+        outputs.removeAll()
+        finish()
+    }
+
+    func push(_ output: Output) async {
+        guard !Task.isCancelled else { return cancel() }
         while outputs.count >= capacity && waiters.isEmpty && !isFinished {
-            await withCheckedContinuation { continuation in
-                pushWaiters.append(continuation)
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    pushWaiters.append(continuation)
+                }
+            } onCancel: {
+                Task { await self.cancel() }
             }
+            guard !Task.isCancelled else { return cancel() }
         }
 
         guard !isFinished else { return }
@@ -687,7 +709,11 @@ private actor SpeakerSegmenterOutputQueue {
         resumeAllProducers()
     }
 
-    func next() async -> SpeakerSegmenterOutput? {
+    func next() async -> Output? {
+        guard !Task.isCancelled else {
+            cancel()
+            return nil
+        }
         if !outputs.isEmpty {
             let output = outputs.removeFirst()
             resumeOneProducer()
@@ -696,8 +722,12 @@ private actor SpeakerSegmenterOutputQueue {
         if isFinished {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        } onCancel: {
+            Task { await self.cancel() }
         }
     }
 

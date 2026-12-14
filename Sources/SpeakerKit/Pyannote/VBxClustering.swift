@@ -22,7 +22,7 @@ actor VBxClustering: Clusterer {
 
         _speakerEmbeddings.sort { ($0.windowIndex, $0.speakerIndex) < ($1.windowIndex, $1.speakerIndex) }
 
-        let (clusters, _, _) = try cluster(embeddings: _speakerEmbeddings, config: config)
+        let (clusters, _) = try cluster(embeddings: _speakerEmbeddings, config: config)
 
         for (clusterIndex, clusterId) in clusters.enumerated() {
             _speakerEmbeddings[clusterIndex].clusterId = clusterId
@@ -45,7 +45,7 @@ actor VBxClustering: Clusterer {
     func cluster(
         embeddings: [SpeakerEmbedding],
         config: VBxClusteringConfig
-    ) throws -> (clusters: [Int], linkageMatrix: [[Float]], centroids: [Int: [Float]]) {
+    ) throws -> (clusters: [Int], linkageMatrix: [[Float]]) {
         let trainableEmbeddings = embeddings.filter { $0.nonOverlappedFrameRatio > config.minActiveRatio }
         let embeddingsFloats = trainableEmbeddings.map { $0.embedding }
 
@@ -122,17 +122,7 @@ actor VBxClustering: Clusterer {
             }
         }
 
-        // Returned centroids use final assignments and the caller-selected embedding source,
-        // uniform across all paths (VBx weighted, kMeans correction, AHC fallback). Empty
-        // clusters (no surviving members under .trainableOnly) are not keyed.
-        let finalCentroids = centroidsFromFinalAssignments(
-            assignments: clusters,
-            embeddings: embeddings,
-            source: config.centroidSource,
-            minActiveRatio: config.minActiveRatio
-        )
-
-        return (clusters, linkageMatrix, finalCentroids)
+        return (clusters, linkageMatrix)
     }
 
     // MARK: - Internal Methods
@@ -201,45 +191,6 @@ actor VBxClustering: Clusterer {
             guard count > 0 else { return sums[ki] }
             return sums[ki].map { $0 / Float(count) }
         }
-    }
-    
-    /// Mean-pools embeddings under final post-reassignment labels, keyed by cluster id.
-        /// Empty clusters (no surviving members after the `.trainableOnly` filter) never get a key.
-    func centroidsFromFinalAssignments(
-        assignments: [Int],
-        embeddings: [SpeakerEmbedding],
-        source: SpeakerCentroidSource,
-        minActiveRatio: Float
-    ) -> [Int: [Float]] {
-        var sums: [Int: [Float]] = [:]
-        var counts: [Int: Int] = [:]
-        for (index, speakerEmbedding) in embeddings.enumerated() {
-            guard index < assignments.count else { continue }
-            let assignment = assignments[index]
-            guard assignment >= 0 else { continue }
-            if source == .trainableOnly, speakerEmbedding.nonOverlappedFrameRatio <= minActiveRatio {
-                continue
-            }
-            let embedding = speakerEmbedding.embedding
-            guard !embedding.isEmpty else { continue }
-            if var existing = sums[assignment] {
-                guard existing.count == embedding.count else { continue }
-                for d in 0..<embedding.count {
-                    existing[d] += embedding[d]
-                }
-                sums[assignment] = existing
-                counts[assignment, default: 0] += 1
-            } else {
-                sums[assignment] = embedding
-                counts[assignment] = 1
-            }
-        }
-        var result: [Int: [Float]] = [:]
-        for (clusterId, sum) in sums {
-            guard let count = counts[clusterId], count > 0 else { continue }
-            result[clusterId] = sum.map { $0 / Float(count) }
-        }
-        return result
     }
 
     private func calculateCentroids(speakerWeights: [[Float]], embeddings: [[Float]]) -> [[Float]] {

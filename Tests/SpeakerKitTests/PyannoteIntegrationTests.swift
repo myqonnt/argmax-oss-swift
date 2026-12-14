@@ -5,6 +5,17 @@ import XCTest
 import WhisperKit
 @testable import SpeakerKit
 
+// Set SPEAKERKIT_MODEL_FOLDER to run the model tests offline with bundled models.
+func makeSpeakerKit(segmenterWorkers: Int = 1, embedderWorkers: Int? = nil) async throws -> SpeakerKit {
+    let folder = ProcessInfo.processInfo.environment["SPEAKERKIT_MODEL_FOLDER"]
+    return try await SpeakerKit(PyannoteConfig(
+        modelFolder: folder,
+        download: folder == nil,
+        concurrentSegmenterWorkers: segmenterWorkers,
+        concurrentEmbedderWorkers: embedderWorkers
+    ))
+}
+
 final class PyannoteIntegrationTests: XCTestCase {
 
     private func loadAudio(named name: String, extension ext: String = "wav") throws -> [Float] {
@@ -17,7 +28,7 @@ final class PyannoteIntegrationTests: XCTestCase {
 
     func testDiarizationWithCustomClusteringOptions() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit()
         let defaultResult = try await speakerKit.diarize(audioArray: audioArray)
         XCTAssertGreaterThan(defaultResult.speakerCount, 0, "Should have at least one speaker")
         XCTAssertFalse(defaultResult.segments.isEmpty, "Should have at least one segment")
@@ -32,7 +43,7 @@ final class PyannoteIntegrationTests: XCTestCase {
 
     func testDiarizationOptionsWithMinActiveOffset() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit()
         let result = try await speakerKit.diarize(audioArray: audioArray, options: PyannoteDiarizationOptions(
             numberOfSpeakers: nil,
             minActiveOffset: 0.5,
@@ -47,7 +58,7 @@ final class PyannoteIntegrationTests: XCTestCase {
 
     func testDiarizationBasicSanity() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit()
         let result = try await speakerKit.diarize(audioArray: audioArray)
         XCTAssertGreaterThan(result.speakerCount, 0, "Should have at least one speaker")
         XCTAssertFalse(result.segments.isEmpty, "Should have at least one segment")
@@ -55,7 +66,7 @@ final class PyannoteIntegrationTests: XCTestCase {
 
     func testDiarizationReportsEmbeddingProgressBeforeClustering() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit()
         let (progress, continuation) = AsyncStream.makeStream(of: Int64.self)
         _ = try await speakerKit.diarize(audioArray: audioArray) { continuation.yield($0.completedUnitCount) }
         continuation.finish()
@@ -69,13 +80,25 @@ final class PyannoteIntegrationTests: XCTestCase {
     }
 
     func testDiarizationStopsWhenCancelledDuringEmbedding() async throws {
+        try await checkCancellation(useAudioSource: false)
+    }
+
+    func testAudioSourceStopsWhenCancelledDuringEmbedding() async throws {
+        try await checkCancellation(useAudioSource: true)
+    }
+
+    private func checkCancellation(useAudioSource: Bool) async throws {
         // Repeat the clip so the segmenter yields many chunks, leaving embedding work to skip after the cancel.
         let clip = try loadAudio(named: "VADAudio")
         let audioArray = Array(repeating: clip, count: 20).flatMap { $0 }
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit(segmenterWorkers: 2, embedderWorkers: useAudioSource ? 2 : 1)
         let (progress, continuation) = AsyncStream.makeStream(of: Int64.self)
         let diarization = Task {
             defer { continuation.finish() }
+            if useAudioSource {
+                let source = ArraySpeakerDiarizationAudioSource(samples: audioArray, sampleRate: 16_000)
+                return try await speakerKit.diarize(audioSource: source) { continuation.yield($0.completedUnitCount) }
+            }
             return try await speakerKit.diarize(audioArray: audioArray) { continuation.yield($0.completedUnitCount) }
         }
 
@@ -90,6 +113,14 @@ final class PyannoteIntegrationTests: XCTestCase {
             _ = try await diarization.value
             XCTFail("A cancelled diarization should throw instead of returning a result, got \(values)")
         } catch is CancellationError {}
+        XCTAssertTrue(values.contains { $0 > 0 })
         XCTAssertLessThan(values.max() ?? 0, 84, "Embedding should stop soon after the cancel, got \(values)")
+
+        if useAudioSource {
+            let source = ArraySpeakerDiarizationAudioSource(samples: clip, sampleRate: 16_000)
+            let retry = try await speakerKit.diarize(audioSource: source)
+            XCTAssertFalse(retry.segments.isEmpty)
+            XCTAssertTrue(retry.speakers.contains { $0.voiceprint != nil })
+        }
     }
 }

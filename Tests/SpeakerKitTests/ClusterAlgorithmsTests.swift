@@ -8,6 +8,21 @@ import XCTest
 
 final class ClusterAlgorithmsTests: XCTestCase {
 
+    func testCancelledTaskStopsLinkageAndVBx() async throws {
+        try await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let embeddings = Array(repeating: Array(repeating: Float(0.1), count: 128), count: 2)
+            XCTAssertThrowsError(try ClusterAlgorithms.fastLinkage(embeddings: embeddings)) {
+                XCTAssertTrue($0 is CancellationError)
+            }
+            XCTAssertThrowsError(try VariationalBayesHiddenMarkovModel.vbx(
+                ahcClusters: [0, 1], pldaEmbeddings: embeddings
+            )) {
+                XCTAssertTrue($0 is CancellationError)
+            }
+        }.value
+    }
+
     func testNegativeClusterIndicesGuard() throws {
         let ahcClusters = [0, 1, -1, 2, -5, 3]
         let pldaEmbeddings = Array(repeating: Array(repeating: Float(0.1), count: 128), count: 6)

@@ -17,7 +17,7 @@ final class ExclusiveReconciliationTests: XCTestCase {
 
     func testExclusiveReconciliationWithPyannote4() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit()
 
         let baseOptions = PyannoteDiarizationOptions(
             clusterDistanceThreshold: 0.3,
@@ -53,7 +53,7 @@ final class ExclusiveReconciliationTests: XCTestCase {
 
     func testExclusiveReconciliationWithSpeakers() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit()
 
         let aggressiveOptions = PyannoteDiarizationOptions(
             numberOfSpeakers: 3,
@@ -84,7 +84,7 @@ final class ExclusiveReconciliationTests: XCTestCase {
 
     func testExclusiveReconciliationWithForcedSpeakerCount() async throws {
         let audioArray = try loadAudio(named: "VADAudio")
-        let speakerKit = try await SpeakerKit()
+        let speakerKit = try await makeSpeakerKit()
 
         let forcedOptions = PyannoteDiarizationOptions(
             numberOfSpeakers: 3,
